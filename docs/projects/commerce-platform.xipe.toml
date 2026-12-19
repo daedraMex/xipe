@@ -1,0 +1,44 @@
+# xipe.toml for daedraMex/commerce-platform (la Tienda).
+# Copy it to the root of commerce-platform as xipe.toml when the Tienda moves to Xipe.
+# It reproduces the rules tools/factory hardcodes today (tests/test_project.py checks it).
+
+[project]
+name = "Tienda"
+approval = "duena"
+figma = true
+
+[models]
+builder = "deepseek/deepseek-flash"
+strong_builder = "deepseek/deepseek-v4-pro"
+reviewer = "anthropic/claude-sonnet-5-5"
+
+[paths]
+# Added to Xipe's base protected paths (a project can only add, never remove).
+protected = [
+  "tools/factory/",
+  # Every script next to the checks, not only check.sh.
+  "backend/scripts/",
+  "web/console/scripts/",
+  # Architecture tests are guards written from agent mistakes.
+  "backend/tests/architecture/",
+]
+# A run may change these, but the owner reads them in full and they never merge alone.
+sensitive = [
+  "backend/apps/accounts/",
+  "backend/apps/stores/",
+  "backend/apps/shared/",
+  "backend/config/",
+  "web/console/src/lib/auth/",
+]
+
+[[areas]]
+name = "backend"
+paths = ["backend/"]
+check = "backend/scripts/check.sh"
+
+[[areas]]
+name = "console"
+paths = ["web/console/", "packages/"]
+check = "web/console/scripts/check.sh"
+port = 3000
+reports = ["web/console/test-results", "web/console/playwright-report"]
