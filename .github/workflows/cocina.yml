@@ -1,0 +1,187 @@
+# Xipe's Cocina, as a reusable workflow. A project repo calls it on
+# `issues: labeled`, pinned to a fixed Xipe commit, with `secrets: inherit`:
+#
+#   uses: daedraMex/xipe/.github/workflows/cocina.yml@<sha>
+#   with: { xipe_ref: <the same sha> }
+#
+# Three disposable machines (ADR-0001):
+#   cocinar   - model keys (environment xipe-cocinar) and a read-only token, no Bot
+#   verificar - no secrets at all
+#   entregar  - the Bot (environment xipe-entregar), no models, never runs repo code
+name: Xipe Cocina
+
+"on":
+  workflow_call:
+    inputs:
+      xipe_ref:
+        description: The Xipe commit this workflow was called at (same as the uses@ pin).
+        type: string
+        required: true
+      owner:
+        description: The only account whose ready-for-agent label counts.
+        type: string
+        default: daedraMex
+
+# One Cocina per repo; the next labeled ticket waits its turn.
+concurrency:
+  group: xipe-cocina-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  gate:
+    name: Portero
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    outputs:
+      cook: ${{ steps.gate.outputs.cook }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          repository: daedraMex/xipe
+          ref: ${{ inputs.xipe_ref }}
+          path: _xipe
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+      - id: gate
+        run: uv run --project _xipe --frozen xipe gate --event "$GITHUB_EVENT_PATH" --owner "$OWNER"
+        env:
+          OWNER: ${{ inputs.owner }}
+      - if: steps.gate.outputs.cook != 'true' && steps.gate.outputs.message != ''
+        run: gh issue comment "$NUMBER" --body "$MESSAGE"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.issue.number }}
+          MESSAGE: ${{ steps.gate.outputs.message }}
+
+  cocinar:
+    name: Cocinar
+    needs: gate
+    if: needs.gate.outputs.cook == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    environment: xipe-cocinar
+    permissions:
+      contents: read
+      issues: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          path: repo
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          repository: daedraMex/xipe
+          ref: ${{ inputs.xipe_ref }}
+          path: _xipe
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+      - name: Install OpenCode
+        run: npm install --global opencode-ai@1.19.6
+      - name: Read the ticket (read-only token)
+        run: |
+          gh issue view "$NUMBER" --json number,title,body,labels,comments > issue.json
+          echo "base_sha=$(git -C repo rev-parse HEAD)" >> "$GITHUB_ENV"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.issue.number }}
+      - name: Cook
+        run: uv run --project _xipe --frozen xipe cocinar --repo repo --issue issue.json --out out --base-sha "$base_sha"
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: cocina
+          path: out/
+          if-no-files-found: error
+
+  verificar:
+    name: Verificar
+    needs: cocinar
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: cocina
+          path: artifact
+      - id: base
+        run: echo "sha=$(jq -r .base_sha artifact/result.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          ref: ${{ steps.base.outputs.sha }}
+          path: repo
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          repository: daedraMex/xipe
+          ref: ${{ inputs.xipe_ref }}
+          path: _xipe
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+      - name: Verify
+        run: uv run --project _xipe --frozen xipe verificar --repo repo --artifact artifact --out verdict
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: verdict
+          path: verdict/
+          if-no-files-found: error
+
+  entregar:
+    name: Entregar
+    needs: verificar
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: xipe-entregar
+    permissions: {}
+    steps:
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
+        with:
+          client-id: ${{ vars.BOT_CLIENT_ID }}
+          private-key: ${{ secrets.BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: cocina
+          path: artifact
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: verdict
+          path: verdict
+      - id: base
+        run: echo "sha=$(jq -r .base_sha artifact/result.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          ref: ${{ steps.base.outputs.sha }}
+          path: repo
+          token: ${{ steps.token.outputs.token }}
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          repository: daedraMex/xipe
+          ref: ${{ inputs.xipe_ref }}
+          path: _xipe
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+      - id: bot
+        run: echo "id=$(gh api "/users/${SLUG}%5Bbot%5D" --jq .id)" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          SLUG: ${{ steps.token.outputs.app-slug }}
+      - name: Deliver
+        run: uv run --project _xipe --frozen xipe entregar --repo repo --artifact artifact --verdict verdict --bot-name "${SLUG}[bot]" --bot-id "$BOT_ID"
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          SLUG: ${{ steps.token.outputs.app-slug }}
+          BOT_ID: ${{ steps.bot.outputs.id }}
