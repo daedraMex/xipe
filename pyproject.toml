@@ -10,6 +10,7 @@ dependencies = [
 [dependency-groups]
 dev = [
     "pytest>=8.0",
+    "pyyaml>=6.0.5",
     "ruff>=0.17.2",
 ]
 
@@ -22,6 +23,7 @@ packages = ["src/factory"]
 
 [project.scripts]
 factory = "factory.main:main"
+xipe = "factory.cocina.cli:main"
 
 [tool.ruff]
 target-version = "py312"
