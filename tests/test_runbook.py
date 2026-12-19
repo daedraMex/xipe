@@ -1,7 +1,9 @@
 import re
 from pathlib import Path
 
-RUNBOOK = Path(__file__).resolve().parents[3] / "docs" / "factory.md"
+# The runbook of the local factory (ThinkCentre) that still runs commerce-platform until
+# it moves to the Cocina; it was copied from commerce-platform with the code it documents.
+RUNBOOK = Path(__file__).resolve().parents[1] / "docs" / "factory.md"
 
 
 def test_runbook_smoke_test_checks_git_and_the_check_runner():

@@ -140,6 +140,7 @@ def test_check_env_uses_the_values_matching_ci():
     }
 
 
+# commerce-platform's CI, which lived next to this code before the move to xipe.
 CI_WORKFLOW = Path(__file__).resolve().parents[3] / ".github" / "workflows" / "ci.yml"
 
 
@@ -158,6 +159,10 @@ def backend_job_env(text: str) -> dict[str, str]:
     return env
 
 
+@pytest.mark.skip(
+    reason="commerce-platform's backend CI is not in this repo; the per-project config "
+    "(xipe #3) replaces these hard-coded test settings"
+)
 def test_test_settings_match_the_ci_backend_job():
     env = backend_job_env(CI_WORKFLOW.read_text())
 
