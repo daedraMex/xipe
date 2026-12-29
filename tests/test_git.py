@@ -1026,7 +1026,8 @@ def test_review_changed_files_lists_new_and_changed_paths(tmp_path):
     _git(repo, "add", ".")
     _git(repo, "commit", "-qm", "base")
     _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
-    (repo / "a.py").write_text("a = 2\n")
+    # A different size: same-size edits in the same second can look unchanged to git.
+    (repo / "a.py").write_text("a = 22\n")
     (repo / "opencode.jsonc").write_text("{}\n")
 
     assert sorted(Git().review_changed_files(repo)) == ["a.py", "opencode.jsonc"]
