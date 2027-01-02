@@ -73,3 +73,10 @@ def test_every_action_is_pinned_by_sha():
             if uses:
                 ref = uses.split("@", 1)[1]
                 assert len(ref) == 40 and all(c in "0123456789abcdef" for c in ref), (name, uses)
+
+
+def test_the_cocina_artifact_is_kept_30_days():
+    steps = jobs()["cocinar"]["steps"]
+    upload = next(s for s in steps if "upload-artifact" in s.get("uses", ""))
+    assert upload["with"]["name"] == "cocina"
+    assert upload["with"]["retention-days"] == 30

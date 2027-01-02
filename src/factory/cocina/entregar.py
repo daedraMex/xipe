@@ -8,6 +8,8 @@ It only runs git and gh. It commits the verified patch as the Bot on the ticket'
 from __future__ import annotations
 
 import json
+import os
+from collections.abc import Mapping
 from pathlib import Path
 
 from ..review_step import defang
@@ -19,11 +21,20 @@ STUCK_PREFIX = "[atorado] "
 FORBIDDEN_BRANCHES = frozenset({"main", "master"})
 
 
-def pr_body(result: dict, verdict: dict) -> str:
+def run_url(env: Mapping[str, str]) -> str:
+    """The Actions run this Cocina is, from the runner's standard variables."""
+    parts = [env.get(k, "") for k in ("GITHUB_SERVER_URL", "GITHUB_REPOSITORY", "GITHUB_RUN_ID")]
+    return f"{parts[0]}/{parts[1]}/actions/runs/{parts[2]}" if all(parts) else ""
+
+
+def pr_body(result: dict, verdict: dict, *, run_link: str = "") -> str:
     summary = defang(result.get("summary") or "(the Constructor wrote no summary)")
     files = "\n".join(f"- `{path}`" for path in verdict.get("changed", []))
     review = review_section(
-        result.get("rounds", []), bool(verdict.get("stuck")), result.get("stuck_reason", "")
+        result.get("rounds", []),
+        bool(verdict.get("stuck")),
+        result.get("stuck_reason", ""),
+        run_url=run_link,
     )
     reviewer = f" and reviewed by `{result['reviewer']}`" if result.get("reviewer") else ""
     return (
@@ -93,7 +104,7 @@ def deliver(
                 "--title",
                 title,
                 "--body",
-                pr_body(result, verdict),
+                pr_body(result, verdict, run_link=run_url(os.environ)),
             ],
             cwd=repo,
         ),

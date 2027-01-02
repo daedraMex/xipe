@@ -692,3 +692,88 @@ def test_running_out_of_time_delivers_a_stuck_pr(tmp_path, minutes, rounds):
     assert len(good.calls) == 1
     title, body = delivered(tmp_path)
     assert title.startswith("[atorado]") and "se acabó el tiempo" in body
+
+
+# --- Respuestas del Revisor en el artefacto (#23) ---------------------------------------
+
+
+def test_each_round_keeps_the_revisors_exact_answer_in_the_artifact(tmp_path):
+    repo = make_repo(tmp_path)
+
+    cook(
+        repo,
+        ISSUE,
+        tmp_path / "out",
+        base_sha="abc",
+        runner=run,
+        agent=writes({"greet.txt": "Hola\n"}),
+        reviewer=reviewing(BLOCKING, CLEAN),
+    )
+
+    reviews = tmp_path / "out" / "reviews"
+    assert sorted(p.name for p in reviews.iterdir()) == ["ronda-1.md", "ronda-2.md"]
+    assert (reviews / "ronda-1.md").read_text(encoding="utf-8") == BLOCKING
+    assert (reviews / "ronda-2.md").read_text(encoding="utf-8") == CLEAN
+
+
+def test_a_clean_first_round_keeps_one_answer(tmp_path):
+    repo = make_repo(tmp_path)
+
+    cook(
+        repo,
+        ISSUE,
+        tmp_path / "out",
+        base_sha="abc",
+        runner=run,
+        agent=writes({"greet.txt": "Hola\n"}),
+        reviewer=reviewing(CLEAN),
+    )
+
+    reviews = tmp_path / "out" / "reviews"
+    assert [p.name for p in reviews.iterdir()] == ["ronda-1.md"]
+    assert (reviews / "ronda-1.md").read_text(encoding="utf-8") == CLEAN
+
+
+def test_an_oversized_answer_keeps_its_first_200_kb_and_says_so(tmp_path):
+    from factory.cocina.revisar import MAX_SAVED_BYTES, save_answer
+
+    path = save_answer(tmp_path, 1, "é" * MAX_SAVED_BYTES)
+
+    text = path.read_text(encoding="utf-8")
+    assert len(text.split("\n\n[Xipe:")[0].encode("utf-8")) <= MAX_SAVED_BYTES
+    assert text.endswith("se guardaron los primeros 200 KB.]\n")
+
+
+def test_the_pr_links_the_answers_but_never_quotes_them(tmp_path, monkeypatch):
+    repo = make_repo(tmp_path, "cook")
+    talkative = "Lo revisé con calma y todo cuadra.\n" + CLEAN
+    cook(
+        repo,
+        ISSUE,
+        tmp_path / "art",
+        base_sha="abc",
+        runner=run,
+        agent=writes({"greet.txt": "Hola\n"}),
+        reviewer=reviewing(talkative),
+    )
+    verify(make_repo(tmp_path, "clean"), tmp_path / "art", tmp_path / "v", runner=run)
+    monkeypatch.setenv("GITHUB_SERVER_URL", "https://github.com")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "daedraMex/xipe-practica")
+    monkeypatch.setenv("GITHUB_RUN_ID", "42")
+    runner = FakeRunner()
+
+    deliver(
+        make_repo(tmp_path, "deliver"),
+        tmp_path / "art",
+        tmp_path / "v",
+        bot_name="b[bot]",
+        bot_id="1",
+        runner=runner,
+    )
+
+    pr = next(c for c in runner.calls if c[:3] == ["gh", "pr", "create"])
+    body = pr[pr.index("--body") + 1]
+    assert "Lo revisé con calma" not in body
+    assert "REVIEW-FINDINGS" not in body
+    assert "https://github.com/daedraMex/xipe-practica/actions/runs/42" in body
+    assert "`reviews/ronda-<n>.md`" in body
