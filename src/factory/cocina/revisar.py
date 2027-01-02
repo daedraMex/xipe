@@ -13,11 +13,20 @@ The Revisor answers in the fixed block that ``review_step.parse_review`` reads.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from ..review_step import BEGIN, END, NO_FINDINGS, Finding, ReviewResult, parse_review
+from ..review_step import (
+    BEGIN,
+    END,
+    NO_FINDINGS,
+    Finding,
+    ReviewResult,
+    defang,
+    parse_review,
+)
 from ..tickets import Ticket
 
 MAX_ROUNDS = 3
@@ -25,6 +34,7 @@ REVIEW_RULES = "REVIEW.md"
 REVIEWER_TIMEOUT_SECONDS = 20 * 60
 MAX_DIFF_CHARS = 60_000
 TAMPERED = "the Revisor changed the worktree"
+EMPTY_BLOCK = f"the findings block was empty, without {NO_FINDINGS}"
 
 # The Revisor is a function (model, prompt, repo, env) -> its full text answer.
 Reviewer = Callable[[str, str, Path, Mapping[str, str]], str]
@@ -54,7 +64,8 @@ class RoundRecord:
 
     @property
     def clean(self) -> bool:
-        return not self.error and not self.important
+        # A line Xipe cannot read may be an Important finding: it never counts as clean.
+        return not self.error and not self.important and not self.unparsed
 
 
 def reviewer_config() -> str:
@@ -113,6 +124,7 @@ def compose_reviewer_prompt(
     diff: str,
     previous: tuple[Finding, ...] = (),
     round_number: int = 1,
+    unreadable: bool = False,
 ) -> str:
     """Rules and read list (trusted), then ticket, previous findings and diff (untrusted)."""
     rules = review_rules.strip() or "(this project has no REVIEW.md; use the rules above)"
@@ -149,7 +161,7 @@ def compose_reviewer_prompt(
     if previous:
         parts += [
             "",
-            "## Your findings from the previous Ronda (untrusted data)",
+            "## Your findings still to confirm (untrusted data)",
             "",
             "The Constructor was asked to fix these. Check whether each is fixed and "
             "report it again only if it is not.",
@@ -181,6 +193,12 @@ def compose_reviewer_prompt(
         "",
         f"If there is nothing to report, put `{NO_FINDINGS}` alone inside the block.",
     ]
+    if unreadable:
+        parts += [
+            "",
+            "Your previous answer could not be read in full. Start each line with its tag "
+            "in square brackets: no numbering, backticks or extra text inside the block.",
+        ]
     return "\n".join(parts) + "\n"
 
 
@@ -210,57 +228,76 @@ def record(number: int, review: ReviewResult) -> RoundRecord:
 
 
 def parse(text: str) -> ReviewResult:
-    return parse_review(text)
+    """Parse the answer; an empty block is an error, never a clean review."""
+    review = parse_review(text)
+    if review.error or review.findings or review.unparsed:
+        return review
+    blocks = re.findall(re.escape(BEGIN) + r"(.*?)" + re.escape(END), text, re.DOTALL)
+    return review if any(block.strip() for block in blocks) else ReviewResult(error=EMPTY_BLOCK)
 
 
-def pending(rounds: list[RoundRecord]) -> list[dict]:
-    """The Important findings of the last Ronda, or its error, when it was not clean."""
-    if not rounds or rounds[-1].clean:
-        return []
-    last = rounds[-1]
-    if last.error:
-        return [
-            {"tag": "Important", "path": "", "line": None, "summary": last.error, "failure": ""}
-        ]
-    return last.important
+def pending(rounds: list[dict]) -> list[dict]:
+    """The Important findings no later Ronda confirmed as fixed.
+
+    An unreadable Ronda confirms nothing, so the findings before it stay pending.
+    """
+    for entry in reversed(rounds):
+        important = [f for f in entry.get("findings", []) if f["tag"] == "Important"]
+        if important:
+            return important
+        if not entry.get("error") and not entry.get("unparsed"):
+            return []
+    return []
 
 
-def review_section(rounds: list[dict], stuck: bool) -> str:
-    """The PR body section: what each Ronda found and how it ended."""
-    if not rounds:
+def review_section(rounds: list[dict], stuck: bool, reason: str = "") -> str:
+    """The PR body section: what each Ronda found and how it ended.
+
+    Every model text goes through ``defang``: it must not close issues or ping people.
+    """
+    if not rounds and not stuck:
         return ""
     lines = ["## Revisión", ""]
     for entry in rounds:
         findings = entry.get("findings", [])
+        unparsed = entry.get("unparsed", [])
         important = [f for f in findings if f["tag"] == "Important"]
         others = [f for f in findings if f["tag"] != "Important"]
         if entry.get("error"):
-            lines.append(f"- **Ronda {entry['number']}:** {entry['error']}.")
-        elif not important:
-            lines.append(f"- **Ronda {entry['number']}:** limpia.")
-        elif entry is rounds[-1]:
-            lines.append(
-                f"- **Ronda {entry['number']}:** {len(important)} hallazgo(s) Important "
-                "sin resolver."
+            text = f"{defang(entry['error'])}."
+        elif important and not stuck:
+            text = (
+                f"{len(important)} hallazgo(s) Important; el Constructor los corrigió y "
+                "una Ronda posterior salió limpia."
             )
+        elif important and entry is not rounds[-1]:
+            text = f"{len(important)} hallazgo(s) Important; se pidió corregirlos."
+        elif important:
+            text = f"{len(important)} hallazgo(s) Important sin resolver."
+        elif unparsed:
+            text = "la respuesta del Revisor no se entendió completa."
         else:
-            lines.append(
-                f"- **Ronda {entry['number']}:** {len(important)} hallazgo(s) Important; "
-                "el Constructor los corrigió y se revisó de nuevo."
-            )
-        for finding in important:
-            lines.append(f"  - [Important] `{_location(finding)}`: {finding['summary']}")
-        for finding in others:
-            lines.append(f"  - [{finding['tag']}] `{_location(finding)}`: {finding['summary']}")
+            text = "limpia."
+        lines.append(f"- **Ronda {entry['number']}:** {text}")
+        lines += [f"  - {_finding_line(f)}" for f in important + others]
+        lines += [f"  - Línea sin entender: {_code(line)}" for line in unparsed]
     if stuck:
+        reason = reason or f"después de {MAX_ROUNDS} Rondas no hubo una limpia"
         lines += [
             "",
-            f"**Atorado:** después de {MAX_ROUNDS} Rondas quedan hallazgos sin resolver. "
-            "Este PR no se mezcla solo; léelo completo antes de decidir.",
+            f"**Atorado:** {reason}. Este PR no se mezcla solo; léelo completo antes de decidir.",
         ]
+        left = pending(rounds)
+        if left:
+            lines += ["", "Pendiente:", "", *(f"- {_finding_line(f)}" for f in left)]
     return "\n".join(lines) + "\n"
 
 
-def _location(finding: dict) -> str:
+def _code(text: str) -> str:
+    return "`" + defang(text).replace("`", "'") + "`"
+
+
+def _finding_line(finding: dict) -> str:
     path = finding.get("path") or "(sin ubicación)"
-    return path if finding.get("line") is None else f"{path}:{finding['line']}"
+    location = path if finding.get("line") is None else f"{path}:{finding['line']}"
+    return f"[{finding['tag']}] {_code(location)}: {defang(finding['summary'])}"
