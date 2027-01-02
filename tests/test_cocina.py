@@ -568,3 +568,127 @@ def test_cook_refuses_a_same_family_pair_even_past_the_config_check(tmp_path, mo
             agent=writes({"greet.txt": "Hola\n"}),
             reviewer=clean_reviewer,
         )
+
+
+def findings_block(text: str) -> str:
+    return f"REVIEW-FINDINGS-BEGIN\n{text}\nREVIEW-FINDINGS-END\n"
+
+
+def cook_with(tmp_path, agent, reviewer, **kwargs):
+    repo = make_repo(tmp_path, "cook")
+    return cook(
+        repo,
+        ISSUE,
+        tmp_path / "art",
+        base_sha="abc",
+        runner=run,
+        agent=agent,
+        reviewer=reviewer,
+        **kwargs,
+    )
+
+
+def delivered(tmp_path) -> tuple[str, str]:
+    verdict = verify(make_repo(tmp_path, "clean"), tmp_path / "art", tmp_path / "v", runner=run)
+    assert verdict.deliver, verdict.reason
+    runner = FakeRunner()
+    deliver(
+        make_repo(tmp_path, "deliver"),
+        tmp_path / "art",
+        tmp_path / "v",
+        bot_name="b[bot]",
+        bot_id="1",
+        runner=runner,
+    )
+    pr = next(c for c in runner.calls if c[:3] == ["gh", "pr", "create"])
+    return pr[pr.index("--title") + 1], pr[pr.index("--body") + 1]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "1. [Important] greet.txt:1 | leaks the key | x -> y",
+        "`[Important] greet.txt:1 | leaks the key | x -> y`",
+        "Important: greet.txt:1 | leaks the key | x -> y",
+    ],
+)
+def test_a_line_xipe_cannot_read_is_never_a_clean_round(tmp_path, line):
+    reviewer = reviewing(findings_block(line))
+
+    result = cook_with(tmp_path, writes({"greet.txt": "Hola\n"}), reviewer)
+
+    assert result.status == "stuck"
+    assert "could not be read in full" in reviewer.calls[1][1]
+    title, body = delivered(tmp_path)
+    assert title.startswith("[atorado]")
+    assert "Línea sin entender" in body and "leaks the key" in body
+
+
+def test_an_empty_findings_block_is_not_a_clean_round(tmp_path):
+    result = cook_with(
+        tmp_path, writes({"greet.txt": "Hola\n"}), reviewing(findings_block(""), CLEAN)
+    )
+
+    assert result.status == "ok"
+    assert result.rounds[0]["error"] and len(result.rounds) == 2
+
+
+def test_an_unreadable_round_does_not_forget_the_findings_before_it(tmp_path):
+    reviewer = reviewing(BLOCKING, "no block", "no block")
+
+    result = cook_with(tmp_path, writes({"greet.txt": "Hola\n"}), reviewer)
+
+    assert result.status == "stuck"
+    assert "greeting misses the name" in reviewer.calls[2][1]
+    _, body = delivered(tmp_path)
+    assert "corrigió" not in body
+    assert "greeting misses the name" in body.split("Pendiente:")[1]
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["fixes #5", "Fixes: #5", "closes acme/shop#5", "resolves https://github.com/a/b/issues/5"],
+)
+def test_model_text_in_the_pr_cannot_close_issues_or_ping(tmp_path, text):
+    line = f"[Nit] greet.txt | {text} for @someone | cosmetic"
+    agent = writes({"greet.txt": "Hola\n"}, decisions=f"# Summary\n\n{text} @someone\n")
+
+    cook_with(tmp_path, agent, reviewing(findings_block(line)))
+
+    _, body = delivered(tmp_path)
+    assert body.startswith("Closes #12\n")
+    assert text not in body and "@someone" not in body
+
+
+def test_a_fix_that_breaks_the_checks_delivers_the_last_green_version(tmp_path):
+    good = writes({"greet.txt": "Hola\n"})
+
+    def agent(model, prompt, repo, env):
+        if "The Revisor found problems" not in prompt:
+            return good(model, prompt, repo, env)
+        (repo / "greet.txt").unlink(missing_ok=True)
+        (repo / "broken.txt").write_text("x\n", encoding="utf-8")
+        return 0
+
+    result = cook_with(tmp_path, agent, reviewing(BLOCKING))
+
+    assert result.status == "stuck" and result.changed == ["greet.txt"]
+    title, body = delivered(tmp_path)
+    assert title.startswith("[atorado]") and "se entrega la versión anterior" in body
+
+
+@pytest.mark.parametrize(("minutes", "rounds"), [(270, 0), (215, 1)])
+def test_running_out_of_time_delivers_a_stuck_pr(tmp_path, minutes, rounds):
+    now = [0.0]
+    good = writes({"greet.txt": "Hola\n"})
+
+    def agent(model, prompt, repo, env):
+        now[0] += minutes * 60
+        return good(model, prompt, repo, env)
+
+    result = cook_with(tmp_path, agent, reviewing(BLOCKING), clock=lambda: now[0])
+
+    assert result.status == "stuck" and len(result.rounds) == rounds
+    assert len(good.calls) == 1
+    title, body = delivered(tmp_path)
+    assert title.startswith("[atorado]") and "se acabó el tiempo" in body

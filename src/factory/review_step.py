@@ -59,7 +59,11 @@ _TEMPLATE_LINES = {
 NO_LOCATION = "(location not given)"
 _EMPTY_FINDING = re.compile(r"^\(?\s*(none|n/?a|no findings|nothing)\b", re.IGNORECASE)
 MAX_UNPARSED_IN_PR = 5
-_CLOSING_KEYWORD = re.compile(r"\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)(\s+#)", re.IGNORECASE)
+# GitHub closes on "fixes #5", "fixes: #5", "fixes owner/repo#5" and "fixes https://…/5".
+_CLOSING_KEYWORD = re.compile(
+    r"\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)(:?\s+(?:(?:[\w.-]+/[\w.-]+)?#|https?://))",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -386,14 +390,14 @@ def build_reviewer_feedback(findings: tuple[Finding, ...], attack: AttackRun | N
     return "\n".join(lines)
 
 
-def _defang(text: str) -> str:
+def defang(text: str) -> str:
     """Keep model text from pinging people or closing issues from a new ticket."""
     text = text.replace("@", "@\u200b")
     return _CLOSING_KEYWORD.sub(lambda m: m.group(1) + "\u200b" + m.group(2), text)
 
 
 def suggested_ticket_title(finding: Finding) -> str:
-    summary = " ".join(_defang(finding.summary).split())[:100] or "(no title)"
+    summary = " ".join(defang(finding.summary).split())[:100] or "(no title)"
     return f"Suggested by review: {summary}"
 
 
@@ -414,9 +418,9 @@ def suggested_ticket_body(finding: Finding, *, ticket_number: int, pr_number: in
                 "",
                 "## Reviewer note (untrusted model output)",
                 "",
-                f"- Location: `{_defang(finding.location)}`",
+                f"- Location: `{defang(finding.location)}`",
                 "",
-                _quote(_defang(f"{finding.summary}\n{finding.failure}")),
+                _quote(defang(f"{finding.summary}\n{finding.failure}")),
             ]
         )
         + "\n"

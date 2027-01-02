@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from ..review_step import defang
 from .revisar import review_section
 from .shell import Runner, must
 
@@ -19,9 +20,11 @@ FORBIDDEN_BRANCHES = frozenset({"main", "master"})
 
 
 def pr_body(result: dict, verdict: dict) -> str:
-    summary = result.get("summary") or "(the Constructor wrote no summary)"
+    summary = defang(result.get("summary") or "(the Constructor wrote no summary)")
     files = "\n".join(f"- `{path}`" for path in verdict.get("changed", []))
-    review = review_section(result.get("rounds", []), bool(verdict.get("stuck")))
+    review = review_section(
+        result.get("rounds", []), bool(verdict.get("stuck")), result.get("stuck_reason", "")
+    )
     reviewer = f" and reviewed by `{result['reviewer']}`" if result.get("reviewer") else ""
     return (
         f"Closes #{result['ticket']}\n\n"

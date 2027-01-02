@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -25,10 +26,11 @@ from ..project import (
 from ..review_step import Finding
 from ..rulebook import compose_builder_prompt
 from ..tickets import Ticket, branch_name
-from .checks import CheckRun, checks_log, run_checks
+from .checks import CHECK_TIMEOUT_SECONDS, CheckRun, checks_log, run_checks
 from .revisar import (
     MAX_ROUNDS,
     REVIEW_RULES,
+    REVIEWER_TIMEOUT_SECONDS,
     TAMPERED,
     Reviewer,
     RoundRecord,
@@ -44,6 +46,13 @@ STRONG_LABEL = "strong-model"
 DEPENDENCIES_LABEL = "dependencies"
 MAX_ATTEMPTS = 3
 AGENT_TIMEOUT_SECONDS = 40 * 60
+# The job in cocina.yml dies at 300 minutes and takes the patch with it, so no step
+# starts unless its own time limit still fits in this budget.
+COOK_BUDGET_SECONDS = 280 * 60
+OUT_OF_TIME = "se acabó el tiempo de la Cocina antes de una Ronda limpia"
+FIX_FAILED = (
+    "la última corrección dejó Checks fallando; se entrega la versión anterior, que sí los pasa"
+)
 DECISIONS = "DECISIONS.md"
 OPEN_QUESTION = "OPEN QUESTION:"
 # Never handed to the agent: GitHub tokens and anything the Bot would use.
@@ -67,6 +76,7 @@ class CookResult:
     allow_dependencies: bool = False
     reviewer: str = ""
     rounds: list[dict] = field(default_factory=list)
+    stuck_reason: str = ""
 
 
 def ticket_from_issue(issue: Mapping[str, Any]) -> tuple[Ticket, list[str]]:
@@ -163,7 +173,13 @@ def cook(
     agent: Agent,
     reviewer: Reviewer,
     env: Mapping[str, str] | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> CookResult:
+    deadline = clock() + COOK_BUDGET_SECONDS
+
+    def fits(seconds: float) -> bool:
+        return clock() + seconds <= deadline
+
     project = load_project_config(repo)
     ticket, comments = ticket_from_issue(issue)
     model = (
@@ -190,6 +206,9 @@ def cook(
         changed: list[str] = []
         checks_feedback = ""
         for attempt in range(1, MAX_ATTEMPTS + 1):
+            areas = len(project.select_areas(changed_paths(repo, runner))) or 1
+            if not fits(AGENT_TIMEOUT_SECONDS + areas * CHECK_TIMEOUT_SECONDS):
+                return "out_of_time", attempt - 1, runs, changed, ""
             prompt = compose_builder_prompt(
                 project, ticket, branch=branch, model=model, agents_md=agents_md, comments=comments
             )
@@ -216,9 +235,12 @@ def cook(
 
     out.mkdir(parents=True, exist_ok=True)
     status, attempts, runs, changed, question = build("")
+    if status == "out_of_time":
+        status = "checks_failed"
     rounds: list[RoundRecord] = []
+    stuck_reason = ""
     if status == "ok":
-        status, extra, runs, changed, question = _review_rounds(
+        status, extra, runs, changed, question, stuck_reason = _review_rounds(
             repo,
             ticket,
             runner=runner,
@@ -227,6 +249,7 @@ def cook(
             review_rules=review_rules,
             env=review_env,
             build=build,
+            fits=fits,
             rounds=rounds,
             runs=runs,
             changed=changed,
@@ -258,6 +281,7 @@ def cook(
         allow_dependencies=DEPENDENCIES_LABEL in ticket.labels,
         reviewer=reviewer_model,
         rounds=[asdict(r) for r in rounds],
+        stuck_reason=stuck_reason,
     )
     (out / "result.json").write_text(json.dumps(asdict(result), indent=2), encoding="utf-8")
     return result
@@ -266,6 +290,16 @@ def cook(
 def _snapshot(repo: Path, runner: Runner) -> str:
     must(runner(["git", "add", "-A"], cwd=repo), "git add")
     return must(runner(["git", "diff", "--cached", "--binary"], cwd=repo), "git diff").out
+
+
+def _tree(repo: Path, runner: Runner) -> str:
+    must(runner(["git", "add", "-A"], cwd=repo), "git add")
+    return must(runner(["git", "write-tree"], cwd=repo), "git write-tree").out.strip()
+
+
+def _restore(repo: Path, tree: str, runner: Runner) -> None:
+    must(runner(["git", "add", "-A"], cwd=repo), "git add")
+    must(runner(["git", "read-tree", "-u", "--reset", tree], cwd=repo), "git read-tree")
 
 
 def _review_rounds(
@@ -278,14 +312,22 @@ def _review_rounds(
     review_rules: str,
     env: Mapping[str, str],
     build: Callable[[str], tuple[str, int, tuple[CheckRun, ...], list[str], str]],
+    fits: Callable[[float], bool],
     rounds: list[RoundRecord],
     runs: tuple[CheckRun, ...],
     changed: list[str],
-) -> tuple[str, int, tuple[CheckRun, ...], list[str], str]:
-    """Up to MAX_ROUNDS Rondas: review, and on Important findings let the Constructor fix."""
+) -> tuple[str, int, tuple[CheckRun, ...], list[str], str, str]:
+    """Up to MAX_ROUNDS Rondas: review, and on Important findings let the Constructor fix.
+
+    The worktree enters every Ronda with its checks green. A fix that runs out of time
+    or leaves them failing is undone, and the last green version is delivered as stuck.
+    """
     previous: tuple[Finding, ...] = ()
+    unreadable = False
     attempts = 0
     for number in range(1, MAX_ROUNDS + 1):
+        if not fits(REVIEWER_TIMEOUT_SECONDS):
+            return "stuck", attempts, runs, changed, "", OUT_OF_TIME
         before = _snapshot(repo, runner)
         prompt = compose_reviewer_prompt(
             ticket,
@@ -293,26 +335,33 @@ def _review_rounds(
             diff=before,
             previous=previous,
             round_number=number,
+            unreadable=unreadable,
         )
         answer = reviewer(reviewer_model, prompt, repo, env)
         if _snapshot(repo, runner) != before:
             rounds.append(RoundRecord(number=number, error=TAMPERED))
-            return "review_failed", attempts, runs, changed, ""
+            return "review_failed", attempts, runs, changed, "", ""
         review = parse(answer)
         rounds.append(record(number, review))
         if rounds[-1].clean:
-            return "ok", attempts, runs, changed, ""
+            return "ok", attempts, runs, changed, "", ""
         if number == MAX_ROUNDS:
-            return "stuck", attempts, runs, changed, ""
-        if review.error:
-            previous = ()
-            continue
+            break
+        unreadable = bool(review.error or review.unparsed)
+        if not review.important:
+            continue  # unreadable: ask again, and keep the findings still to confirm
         previous = review.important
-        status, used, runs, changed, question = build(fix_feedback(previous))
+        green = _tree(repo, runner)
+        status, used, new_runs, new_changed, question = build(fix_feedback(previous))
         attempts += used
+        if status in ("out_of_time", "checks_failed"):
+            _restore(repo, green, runner)
+            reason = OUT_OF_TIME if status == "out_of_time" else FIX_FAILED
+            return "stuck", attempts, runs, changed, "", reason
+        runs, changed = new_runs, new_changed
         if status != "ok":
-            return status, attempts, runs, changed, question
-    return "stuck", attempts, runs, changed, ""
+            return status, attempts, runs, changed, question, ""
+    return "stuck", attempts, runs, changed, "", ""
 
 
 def _open_question(repo: Path) -> str:
