@@ -39,6 +39,7 @@ from .revisar import (
     parse,
     record,
     reviewer_config,
+    save_answer,
 )
 from .shell import Runner, must
 
@@ -253,6 +254,7 @@ def cook(
             rounds=rounds,
             runs=runs,
             changed=changed,
+            out=out,
         )
         attempts += extra
 
@@ -316,6 +318,7 @@ def _review_rounds(
     rounds: list[RoundRecord],
     runs: tuple[CheckRun, ...],
     changed: list[str],
+    out: Path,
 ) -> tuple[str, int, tuple[CheckRun, ...], list[str], str, str]:
     """Up to MAX_ROUNDS Rondas: review, and on Important findings let the Constructor fix.
 
@@ -338,6 +341,7 @@ def _review_rounds(
             unreadable=unreadable,
         )
         answer = reviewer(reviewer_model, prompt, repo, env)
+        save_answer(out, number, answer)
         if _snapshot(repo, runner) != before:
             rounds.append(RoundRecord(number=number, error=TAMPERED))
             return "review_failed", attempts, runs, changed, "", ""

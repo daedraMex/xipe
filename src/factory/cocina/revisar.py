@@ -30,6 +30,11 @@ from ..review_step import (
 from ..tickets import Ticket
 
 MAX_ROUNDS = 3
+REVIEWS_DIR = "reviews"
+MAX_SAVED_BYTES = 200 * 1024
+SAVED_CUT_NOTE = (
+    "\n\n[Xipe: la respuesta pasaba de 200 KB; aquí se guardaron los primeros 200 KB.]\n"
+)
 REVIEW_RULES = "REVIEW.md"
 REVIEWER_TIMEOUT_SECONDS = 20 * 60
 MAX_DIFF_CHARS = 60_000
@@ -250,7 +255,32 @@ def pending(rounds: list[dict]) -> list[dict]:
     return []
 
 
-def review_section(rounds: list[dict], stuck: bool, reason: str = "") -> str:
+def save_answer(out: Path, number: int, answer: str) -> Path:
+    """Keep the Revisor's full answer of one Ronda in the artifact, as data.
+
+    It is written as-is (never executed and never copied into the PR body); an answer
+    over MAX_SAVED_BYTES keeps its first MAX_SAVED_BYTES and says so at the end.
+    """
+    folder = out / REVIEWS_DIR
+    folder.mkdir(parents=True, exist_ok=True)
+    data = answer.encode("utf-8")
+    if len(data) > MAX_SAVED_BYTES:
+        answer = data[:MAX_SAVED_BYTES].decode("utf-8", errors="ignore") + SAVED_CUT_NOTE
+    path = folder / f"ronda-{number}.md"
+    path.write_text(answer, encoding="utf-8")
+    return path
+
+
+def answers_line(run_url: str) -> str:
+    """Where the Revisor's full answers are: the ``cocina`` artifact of the run."""
+    where = f"de [la corrida]({run_url})" if run_url else "de la corrida"
+    return (
+        f"Las respuestas completas del Revisor están en el artefacto `cocina` {where} "
+        f"(`{REVIEWS_DIR}/ronda-<n>.md`), guardado 30 días."
+    )
+
+
+def review_section(rounds: list[dict], stuck: bool, reason: str = "", *, run_url: str = "") -> str:
     """The PR body section: what each Ronda found and how it ended.
 
     Every model text goes through ``defang``: it must not close issues or ping people.
@@ -290,6 +320,8 @@ def review_section(rounds: list[dict], stuck: bool, reason: str = "") -> str:
         left = pending(rounds)
         if left:
             lines += ["", "Pendiente:", "", *(f"- {_finding_line(f)}" for f in left)]
+    if rounds:
+        lines += ["", answers_line(run_url)]
     return "\n".join(lines) + "\n"
 
 
