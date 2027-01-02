@@ -11,6 +11,7 @@ from pathlib import Path
 from .cocinar import cook, opencode_agent
 from .entregar import deliver
 from .gate import should_cook
+from .revisar import opencode_reviewer
 from .shell import run
 from .verificar import verify
 
@@ -56,8 +57,12 @@ def main(argv: list[str] | None = None) -> int:
             base_sha=args.base_sha,
             runner=run,
             agent=opencode_agent(run),
+            reviewer=opencode_reviewer(run),
         )
-        print(f"cocinar: {result.status} after {result.attempts} attempt(s)")
+        print(
+            f"cocinar: {result.status} after {result.attempts} attempt(s), "
+            f"{len(result.rounds)} Ronda(s)"
+        )
         return 0
     if args.machine == "verificar":
         repo, art, out = args.repo.resolve(), args.artifact.resolve(), args.out.resolve()

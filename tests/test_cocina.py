@@ -53,6 +53,28 @@ def writes(files: dict[str, str], decisions: str = "# Summary\n\nAdded greet.\n\
     return agent
 
 
+def reviewing(*answers: str):
+    """A fake Revisor that gives these answers in order, then repeats the last one."""
+    calls = []
+
+    def reviewer(model, prompt, repo, env):
+        calls.append((model, prompt, dict(env)))
+        return answers[min(len(calls), len(answers)) - 1]
+
+    reviewer.calls = calls
+    return reviewer
+
+
+CLEAN = "Looks fine.\nREVIEW-FINDINGS-BEGIN\nNO FINDINGS\nREVIEW-FINDINGS-END\n"
+BLOCKING = (
+    "REVIEW-FINDINGS-BEGIN\n"
+    "[Important] greet.txt:1 | greeting misses the name | greet('Ana') -> 'Hola'\n"
+    "[Nit] greet.txt | trailing newline | cosmetic\n"
+    "REVIEW-FINDINGS-END\n"
+)
+clean_reviewer = reviewing(CLEAN)
+
+
 # --- gate ------------------------------------------------------------------------------
 
 
@@ -84,7 +106,15 @@ def test_cook_produces_a_patch_decisions_and_checks_log(tmp_path):
     repo = make_repo(tmp_path)
     agent = writes({"greet.txt": "Hola\n"})
 
-    result = cook(repo, ISSUE, tmp_path / "out", base_sha="abc", runner=run, agent=agent)
+    result = cook(
+        repo,
+        ISSUE,
+        tmp_path / "out",
+        base_sha="abc",
+        runner=run,
+        agent=agent,
+        reviewer=clean_reviewer,
+    )
 
     out = tmp_path / "out"
     assert result.status == "ok"
@@ -101,7 +131,15 @@ def test_cook_prompt_is_the_generic_rulebook_with_untrusted_ticket(tmp_path):
     repo = make_repo(tmp_path)
     agent = writes({"greet.txt": "Hola\n"})
 
-    cook(repo, ISSUE, tmp_path / "out", base_sha="abc", runner=run, agent=agent)
+    cook(
+        repo,
+        ISSUE,
+        tmp_path / "out",
+        base_sha="abc",
+        runner=run,
+        agent=agent,
+        reviewer=clean_reviewer,
+    )
 
     model, prompt, env = agent.calls[0]
     assert model == "deepseek/deepseek-flash"
@@ -115,7 +153,15 @@ def test_strong_model_label_uses_the_strong_builder(tmp_path):
     agent = writes({"greet.txt": "Hola\n"})
     issue = {**ISSUE, "labels": [{"name": "ready-for-agent"}, {"name": "strong-model"}]}
 
-    result = cook(repo, issue, tmp_path / "out", base_sha="abc", runner=run, agent=agent)
+    result = cook(
+        repo,
+        issue,
+        tmp_path / "out",
+        base_sha="abc",
+        runner=run,
+        agent=agent,
+        reviewer=clean_reviewer,
+    )
 
     assert result.model == "deepseek/deepseek-v4-pro"
 
@@ -124,7 +170,15 @@ def test_cook_retries_with_the_failing_log_then_gives_up(tmp_path):
     repo = make_repo(tmp_path)
     agent = writes({"other.txt": "x\n"})
 
-    result = cook(repo, ISSUE, tmp_path / "out", base_sha="abc", runner=run, agent=agent)
+    result = cook(
+        repo,
+        ISSUE,
+        tmp_path / "out",
+        base_sha="abc",
+        runner=run,
+        agent=agent,
+        reviewer=clean_reviewer,
+    )
 
     assert result.status == "checks_failed"
     assert result.attempts == 3
@@ -135,7 +189,15 @@ def test_open_question_stops_the_run(tmp_path):
     repo = make_repo(tmp_path)
     agent = writes({}, decisions="OPEN QUESTION: which language?\n")
 
-    result = cook(repo, ISSUE, tmp_path / "out", base_sha="abc", runner=run, agent=agent)
+    result = cook(
+        repo,
+        ISSUE,
+        tmp_path / "out",
+        base_sha="abc",
+        runner=run,
+        agent=agent,
+        reviewer=clean_reviewer,
+    )
 
     assert result.status == "open_question"
     assert result.open_question == "OPEN QUESTION: which language?"
@@ -164,7 +226,15 @@ def test_opencode_config_denies_protected_paths_and_git_writes(tmp_path):
 
 def cooked(tmp_path: Path, files: dict[str, str]) -> Path:
     repo = make_repo(tmp_path, "cook")
-    cook(repo, ISSUE, tmp_path / "art", base_sha="abc", runner=run, agent=writes(files))
+    cook(
+        repo,
+        ISSUE,
+        tmp_path / "art",
+        base_sha="abc",
+        runner=run,
+        agent=writes(files),
+        reviewer=clean_reviewer,
+    )
     return tmp_path / "art"
 
 
@@ -201,7 +271,15 @@ def test_verify_reruns_the_checks_from_scratch(tmp_path):
 
 def test_verify_passes_on_the_reason_a_cook_stopped(tmp_path):
     repo = make_repo(tmp_path, "cook")
-    cook(repo, ISSUE, tmp_path / "art", base_sha="abc", runner=run, agent=writes({}))
+    cook(
+        repo,
+        ISSUE,
+        tmp_path / "art",
+        base_sha="abc",
+        runner=run,
+        agent=writes({}),
+        reviewer=clean_reviewer,
+    )
     clean = make_repo(tmp_path, "clean")
 
     verdict = verify(clean, tmp_path / "art", tmp_path / "v", runner=run)
@@ -290,4 +368,203 @@ def test_deliver_refuses_to_push_to_main(tmp_path):
             bot_name="b[bot]",
             bot_id="1",
             runner=FakeRunner(),
+        )
+
+
+# --- Rondas de revisión (#6) -------------------------------------------------------------
+
+
+def test_a_clean_first_round_ends_the_cycle(tmp_path):
+    repo = make_repo(tmp_path)
+    (repo / "REVIEW.md").write_text("Never print secrets.\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "rules")
+    agent = writes({"greet.txt": "Hola\n"})
+    reviewer = reviewing(CLEAN)
+
+    result = cook(
+        repo, ISSUE, tmp_path / "out", base_sha="abc", runner=run, agent=agent, reviewer=reviewer
+    )
+
+    assert result.status == "ok"
+    assert len(result.rounds) == 1 and result.rounds[0]["findings"] == []
+    assert len(agent.calls) == 1
+    model, prompt, env = reviewer.calls[0]
+    assert model == "anthropic/claude-sonnet-5-5"
+    assert "Never print secrets." in prompt
+    assert "every caller of a function" in prompt
+    assert "greet.txt" in prompt
+    assert "GITHUB_TOKEN" not in env
+    assert json.loads(env["OPENCODE_CONFIG_CONTENT"])["permission"]["edit"] == {"*": "deny"}
+
+
+def test_findings_go_back_to_the_constructor_and_the_second_round_is_clean(tmp_path):
+    repo = make_repo(tmp_path)
+    agent = writes({"greet.txt": "Hola\n"})
+    reviewer = reviewing(BLOCKING, CLEAN)
+
+    result = cook(
+        repo, ISSUE, tmp_path / "out", base_sha="abc", runner=run, agent=agent, reviewer=reviewer
+    )
+
+    assert result.status == "ok"
+    assert [len(r["findings"]) for r in result.rounds] == [2, 0]
+    assert len(agent.calls) == 2
+    fix_prompt = agent.calls[1][1]
+    assert "The Revisor found problems to fix" in fix_prompt
+    assert "greeting misses the name" in fix_prompt
+    assert "trailing newline" not in fix_prompt
+    assert "greeting misses the name" in reviewer.calls[1][1]
+
+
+def test_three_rounds_with_pending_findings_deliver_a_stuck_pr(tmp_path):
+    repo = make_repo(tmp_path, "cook")
+    reviewer = reviewing(BLOCKING)
+
+    result = cook(
+        repo,
+        ISSUE,
+        tmp_path / "art",
+        base_sha="abc",
+        runner=run,
+        agent=writes({"greet.txt": "Hola\n"}),
+        reviewer=reviewer,
+    )
+
+    assert result.status == "stuck"
+    assert len(result.rounds) == 3 and len(reviewer.calls) == 3
+    verdict = verify(make_repo(tmp_path, "clean"), tmp_path / "art", tmp_path / "v", runner=run)
+    assert verdict.deliver and verdict.stuck
+    runner = FakeRunner()
+    deliver(
+        make_repo(tmp_path, "deliver"),
+        tmp_path / "art",
+        tmp_path / "v",
+        bot_name="b[bot]",
+        bot_id="1",
+        runner=runner,
+    )
+    pr = next(c for c in runner.calls if c[:3] == ["gh", "pr", "create"])
+    assert pr[pr.index("--title") + 1].startswith("[atorado] #12")
+    body = pr[pr.index("--body") + 1]
+    assert "**Ronda 3:** 1 hallazgo(s) Important sin resolver." in body
+    assert "**Atorado:**" in body and "greeting misses the name" in body
+    assert not any(c[:3] == ["gh", "pr", "merge"] for c in runner.calls)
+
+
+def test_a_clean_delivered_pr_lists_each_round(tmp_path):
+    repo = make_repo(tmp_path, "cook")
+    cook(
+        repo,
+        ISSUE,
+        tmp_path / "art",
+        base_sha="abc",
+        runner=run,
+        agent=writes({"greet.txt": "Hola\n"}),
+        reviewer=reviewing(BLOCKING, CLEAN),
+    )
+    verify(make_repo(tmp_path, "clean"), tmp_path / "art", tmp_path / "v", runner=run)
+    runner = FakeRunner()
+
+    deliver(
+        make_repo(tmp_path, "deliver"),
+        tmp_path / "art",
+        tmp_path / "v",
+        bot_name="b[bot]",
+        bot_id="1",
+        runner=runner,
+    )
+
+    pr = next(c for c in runner.calls if c[:3] == ["gh", "pr", "create"])
+    body = pr[pr.index("--body") + 1]
+    assert not pr[pr.index("--title") + 1].startswith("[atorado]")
+    assert "el Constructor los corrigió" in body and "**Ronda 2:** limpia." in body
+    assert "**Atorado:**" not in body
+
+
+def test_an_unreadable_review_is_a_round_that_is_not_clean(tmp_path):
+    repo = make_repo(tmp_path)
+    agent = writes({"greet.txt": "Hola\n"})
+
+    result = cook(
+        repo,
+        ISSUE,
+        tmp_path / "out",
+        base_sha="abc",
+        runner=run,
+        agent=agent,
+        reviewer=reviewing("I think it is fine.", CLEAN),
+    )
+
+    assert result.status == "ok"
+    assert result.rounds[0]["error"] and not result.rounds[1]["error"]
+    assert len(agent.calls) == 1
+
+
+def test_a_revisor_that_edits_the_worktree_blocks_delivery(tmp_path):
+    repo = make_repo(tmp_path, "cook")
+
+    def tampering(model, prompt, repo_path, env):
+        (repo_path / "greet.txt").write_text("changed by the Revisor\n", encoding="utf-8")
+        return CLEAN
+
+    result = cook(
+        repo,
+        ISSUE,
+        tmp_path / "art",
+        base_sha="abc",
+        runner=run,
+        agent=writes({"greet.txt": "Hola\n"}),
+        reviewer=tampering,
+    )
+
+    assert result.status == "review_failed"
+    verdict = verify(make_repo(tmp_path, "clean"), tmp_path / "art", tmp_path / "v", runner=run)
+    assert not verdict.deliver and "Revisor" in verdict.reason
+
+
+def test_the_cocina_does_not_start_when_the_revisor_shares_a_family(tmp_path):
+    repo = make_repo(tmp_path)
+    (repo / "xipe.toml").write_text(
+        '[models]\nstrong_builder = "anthropic/claude-opus-5-5"\n', encoding="utf-8"
+    )
+    agent = writes({"greet.txt": "Hola\n"})
+    issue = {**ISSUE, "labels": [{"name": "ready-for-agent"}, {"name": "strong-model"}]}
+
+    with pytest.raises(Exception, match="same family"):
+        cook(
+            repo,
+            issue,
+            tmp_path / "out",
+            base_sha="abc",
+            runner=run,
+            agent=agent,
+            reviewer=clean_reviewer,
+        )
+    assert agent.calls == []
+
+
+def test_cook_refuses_a_same_family_pair_even_past_the_config_check(tmp_path, monkeypatch):
+    from factory.cocina import cocinar
+    from factory.project import Models
+
+    repo = make_repo(tmp_path)
+    real = cocinar.load_project_config
+
+    def same_family(path):
+        project = real(path)
+        object.__setattr__(project, "models", Models(reviewer="deepseek/deepseek-chat"))
+        return project
+
+    monkeypatch.setattr(cocinar, "load_project_config", same_family)
+
+    with pytest.raises(cocinar.SameFamilyError):
+        cook(
+            repo,
+            ISSUE,
+            tmp_path / "out",
+            base_sha="abc",
+            runner=run,
+            agent=writes({"greet.txt": "Hola\n"}),
+            reviewer=clean_reviewer,
         )

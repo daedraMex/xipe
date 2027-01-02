@@ -20,7 +20,11 @@ STATUS_TEXT = {
     "open_question": "the Constructor stopped with an open question",
     "no_changes": "the Constructor made no changes",
     "checks_failed": "the checks still failed after every attempt",
+    "review_failed": "the Revisor changed the worktree, so its review cannot be trusted",
 }
+# Statuses that still deliver a PR. "stuck": the Revisor's findings are still pending
+# after the last Ronda; the PR opens marked as stuck and never merges on its own.
+DELIVERABLE = frozenset({"ok", "stuck"})
 
 
 @dataclass
@@ -29,6 +33,7 @@ class Verdict:
     reason: str
     changed: list[str] = field(default_factory=list)
     protected: list[str] = field(default_factory=list)
+    stuck: bool = False
 
 
 def verify(repo: Path, artifact: Path, out: Path, *, runner: Runner) -> Verdict:
@@ -40,7 +45,7 @@ def verify(repo: Path, artifact: Path, out: Path, *, runner: Runner) -> Verdict:
 
 def _verify(repo: Path, artifact: Path, out: Path, runner: Runner) -> Verdict:
     result = json.loads((artifact / "result.json").read_text(encoding="utf-8"))
-    if result["status"] != "ok":
+    if result["status"] not in DELIVERABLE:
         reason = STATUS_TEXT.get(result["status"], result["status"])
         if result.get("open_question"):
             reason += f": {result['open_question']}"
@@ -80,4 +85,11 @@ def _verify(repo: Path, artifact: Path, out: Path, runner: Runner) -> Verdict:
     if failed:
         reason = "the checks failed on a clean checkout: " + ", ".join(failed)
         return Verdict(False, reason, changed)
+    if result["status"] == "stuck":
+        return Verdict(
+            True,
+            "patch applies, no protected paths, checks pass; the Revisor's findings are pending",
+            changed,
+            stuck=True,
+        )
     return Verdict(True, "patch applies, no protected paths, checks pass", changed)
