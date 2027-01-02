@@ -10,20 +10,25 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from .revisar import review_section
 from .shell import Runner, must
 
 BRANCH_PREFIX = "nf/"
+STUCK_PREFIX = "[atorado] "
 FORBIDDEN_BRANCHES = frozenset({"main", "master"})
 
 
 def pr_body(result: dict, verdict: dict) -> str:
     summary = result.get("summary") or "(the Constructor wrote no summary)"
     files = "\n".join(f"- `{path}`" for path in verdict.get("changed", []))
+    review = review_section(result.get("rounds", []), bool(verdict.get("stuck")))
+    reviewer = f" and reviewed by `{result['reviewer']}`" if result.get("reviewer") else ""
     return (
         f"Closes #{result['ticket']}\n\n"
         f"## Summary\n\n{summary}\n\n"
-        f"## Files\n\n{files}\n\n"
-        f"Cooked by Xipe with `{result['model']}` in {result['attempts']} attempt(s); "
+        + (review + "\n" if review else "")
+        + f"## Files\n\n{files}\n\n"
+        f"Cooked by Xipe with `{result['model']}` in {result['attempts']} attempt(s){reviewer}; "
         "Verificar applied the patch on a clean checkout, found no protected paths and "
         "ran the checks again.\n"
     )
@@ -70,6 +75,8 @@ def deliver(
     )
     must(runner(["git", "push", "origin", f"HEAD:refs/heads/{branch}"], cwd=repo), "git push")
     title = f"#{number}: {result['title']}"
+    if verdict.get("stuck"):
+        title = STUCK_PREFIX + title
     must(
         runner(
             [

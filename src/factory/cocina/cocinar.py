@@ -20,10 +20,24 @@ from ..project import (
     BASE_PROTECTED_PREFIXES,
     ProjectConfig,
     load_project_config,
+    model_family,
 )
+from ..review_step import Finding
 from ..rulebook import compose_builder_prompt
 from ..tickets import Ticket, branch_name
 from .checks import CheckRun, checks_log, run_checks
+from .revisar import (
+    MAX_ROUNDS,
+    REVIEW_RULES,
+    TAMPERED,
+    Reviewer,
+    RoundRecord,
+    compose_reviewer_prompt,
+    fix_feedback,
+    parse,
+    record,
+    reviewer_config,
+)
 from .shell import Runner, must
 
 STRONG_LABEL = "strong-model"
@@ -45,12 +59,14 @@ class CookResult:
     branch: str
     model: str
     base_sha: str
-    status: str  # ok | open_question | no_changes | checks_failed
+    status: str  # ok | stuck | open_question | no_changes | checks_failed | review_failed
     attempts: int
     changed: list[str] = field(default_factory=list)
     open_question: str = ""
     summary: str = ""
     allow_dependencies: bool = False
+    reviewer: str = ""
+    rounds: list[dict] = field(default_factory=list)
 
 
 def ticket_from_issue(issue: Mapping[str, Any]) -> tuple[Ticket, list[str]]:
@@ -133,6 +149,10 @@ def changed_paths(repo: Path, runner: Runner) -> list[str]:
     return [line for line in out.splitlines() if line and line != DECISIONS]
 
 
+class SameFamilyError(RuntimeError):
+    """The Revisor and the Constructor of this ticket come from the same model family."""
+
+
 def cook(
     repo: Path,
     issue: Mapping[str, Any],
@@ -141,6 +161,7 @@ def cook(
     base_sha: str,
     runner: Runner,
     agent: Agent,
+    reviewer: Reviewer,
     env: Mapping[str, str] | None = None,
 ) -> CookResult:
     project = load_project_config(repo)
@@ -148,40 +169,69 @@ def cook(
     model = (
         project.models.strong_builder if STRONG_LABEL in ticket.labels else project.models.builder
     )
+    reviewer_model = project.models.reviewer
+    if model_family(model) == model_family(reviewer_model):
+        raise SameFamilyError(
+            f"the Revisor {reviewer_model} is from the same family as the Constructor {model}"
+        )
     branch = branch_name(ticket)
     agents_file = repo / "AGENTS.md"
     agents_md = agents_file.read_text(encoding="utf-8") if agents_file.is_file() else ""
-    config = opencode_config(project)
-    run_env = agent_env(env if env is not None else os.environ, config)
+    # Read before the Constructor runs: the rules come from the base commit.
+    rules_file = repo / REVIEW_RULES
+    review_rules = rules_file.read_text(encoding="utf-8") if rules_file.is_file() else ""
+    base_env = env if env is not None else os.environ
+    build_env = agent_env(base_env, opencode_config(project))
+    review_env = agent_env(base_env, reviewer_config())
+
+    def build(feedback: str) -> tuple[str, int, tuple[CheckRun, ...], list[str], str]:
+        """Run the Constructor until the checks pass, it asks, or MAX_ATTEMPTS run out."""
+        runs: tuple[CheckRun, ...] = ()
+        changed: list[str] = []
+        checks_feedback = ""
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            prompt = compose_builder_prompt(
+                project, ticket, branch=branch, model=model, agents_md=agents_md, comments=comments
+            )
+            if feedback:
+                prompt += "\n" + feedback
+            if checks_feedback:
+                prompt += (
+                    "\n## Checks are still failing\n\n```\n"
+                    + checks_feedback
+                    + "\n```\n\nFix them.\n"
+                )
+            agent(model, prompt, repo, build_env)
+            question = _open_question(repo)
+            if question:
+                return "open_question", attempt, runs, changed, question
+            changed = changed_paths(repo, runner)
+            if not changed:
+                return "no_changes", attempt, runs, changed, ""
+            runs = run_checks(project, repo, changed, runner)
+            if all(run.passed for run in runs):
+                return "ok", attempt, runs, changed, ""
+            checks_feedback = checks_log(r for r in runs if not r.passed)
+        return "checks_failed", MAX_ATTEMPTS, runs, changed, ""
 
     out.mkdir(parents=True, exist_ok=True)
-    feedback = ""
-    runs: tuple[CheckRun, ...] = ()
-    changed: list[str] = []
-    status = "checks_failed"
-    question = ""
-    attempts = 0
-    while attempts < MAX_ATTEMPTS:
-        attempts += 1
-        prompt = compose_builder_prompt(
-            project, ticket, branch=branch, model=model, agents_md=agents_md, comments=comments
+    status, attempts, runs, changed, question = build("")
+    rounds: list[RoundRecord] = []
+    if status == "ok":
+        status, extra, runs, changed, question = _review_rounds(
+            repo,
+            ticket,
+            runner=runner,
+            reviewer=reviewer,
+            reviewer_model=reviewer_model,
+            review_rules=review_rules,
+            env=review_env,
+            build=build,
+            rounds=rounds,
+            runs=runs,
+            changed=changed,
         )
-        if feedback:
-            prompt += "\n## Checks are still failing\n\n```\n" + feedback + "\n```\n\nFix them.\n"
-        agent(model, prompt, repo, run_env)
-        question = _open_question(repo)
-        if question:
-            status = "open_question"
-            break
-        changed = changed_paths(repo, runner)
-        if not changed:
-            status = "no_changes"
-            break
-        runs = run_checks(project, repo, changed, runner)
-        if all(run.passed for run in runs):
-            status = "ok"
-            break
-        feedback = checks_log(r for r in runs if not r.passed)
+        attempts += extra
 
     decisions = repo / DECISIONS
     summary = ""
@@ -206,9 +256,63 @@ def cook(
         open_question=question,
         summary=summary,
         allow_dependencies=DEPENDENCIES_LABEL in ticket.labels,
+        reviewer=reviewer_model,
+        rounds=[asdict(r) for r in rounds],
     )
     (out / "result.json").write_text(json.dumps(asdict(result), indent=2), encoding="utf-8")
     return result
+
+
+def _snapshot(repo: Path, runner: Runner) -> str:
+    must(runner(["git", "add", "-A"], cwd=repo), "git add")
+    return must(runner(["git", "diff", "--cached", "--binary"], cwd=repo), "git diff").out
+
+
+def _review_rounds(
+    repo: Path,
+    ticket: Ticket,
+    *,
+    runner: Runner,
+    reviewer: Reviewer,
+    reviewer_model: str,
+    review_rules: str,
+    env: Mapping[str, str],
+    build: Callable[[str], tuple[str, int, tuple[CheckRun, ...], list[str], str]],
+    rounds: list[RoundRecord],
+    runs: tuple[CheckRun, ...],
+    changed: list[str],
+) -> tuple[str, int, tuple[CheckRun, ...], list[str], str]:
+    """Up to MAX_ROUNDS Rondas: review, and on Important findings let the Constructor fix."""
+    previous: tuple[Finding, ...] = ()
+    attempts = 0
+    for number in range(1, MAX_ROUNDS + 1):
+        before = _snapshot(repo, runner)
+        prompt = compose_reviewer_prompt(
+            ticket,
+            review_rules=review_rules,
+            diff=before,
+            previous=previous,
+            round_number=number,
+        )
+        answer = reviewer(reviewer_model, prompt, repo, env)
+        if _snapshot(repo, runner) != before:
+            rounds.append(RoundRecord(number=number, error=TAMPERED))
+            return "review_failed", attempts, runs, changed, ""
+        review = parse(answer)
+        rounds.append(record(number, review))
+        if rounds[-1].clean:
+            return "ok", attempts, runs, changed, ""
+        if number == MAX_ROUNDS:
+            return "stuck", attempts, runs, changed, ""
+        if review.error:
+            previous = ()
+            continue
+        previous = review.important
+        status, used, runs, changed, question = build(fix_feedback(previous))
+        attempts += used
+        if status != "ok":
+            return status, attempts, runs, changed, question
+    return "stuck", attempts, runs, changed, ""
 
 
 def _open_question(repo: Path) -> str:

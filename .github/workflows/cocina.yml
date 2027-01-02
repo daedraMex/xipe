@@ -63,7 +63,7 @@ jobs:
     needs: gate
     if: needs.gate.outputs.cook == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 300  # Constructor attempts plus up to three Rondas of review and fixes
     environment: xipe-cocinar
     permissions:
       contents: read
